@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "name": "GPU",
+      "minimum_vram_mib": 16384,
+      "chat": "qwen3.5:9b",
+      "reason": "A larger multimodal model for source-based answers and visual document questions.",
+      "minimum_ram_mib": 15000
+    },
+    {
+      "name": "CPU",
+      "minimum_vram_mib": 0,
+      "chat": "qwen3.5:4b",
+      "reason": "A compact multimodal model for text and images with a smaller CPU and memory footprint.",
+      "minimum_ram_mib": 15000
+    },
+    {
+      "name": "Low-memory CPU",
+      "minimum_vram_mib": 0,
+      "minimum_ram_mib": 0,
+      "chat": "qwen3.5:2b",
+      "reason": "A smaller multimodal model for VMs with less than 16 GiB of RAM."
+    }
+  ],
+  "embedding": "embeddinggemma"
+}

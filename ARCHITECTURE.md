@@ -42,3 +42,31 @@ The API binds to loopback, bounds active requests and generation streams, and re
 | Availability must survive VM loss | Replicate a validated index snapshot to independent read replicas with local disks, or adopt a replicated search backend if updates must be visible across replicas immediately. |
 
 Benchmark with real PDFs and spreadsheets, short exact queries, natural-language paraphrases, and questions the corpus cannot answer. Record ingest time, Recall@k against labeled passages, warm and cold retrieval p50/p95, generation time to first token, and tokens per second under normal and peak concurrency. Check citation correctness alongside model throughput. [vLLM online serving](https://docs.vllm.ai/en/latest/serving/online_serving/)
+
+## Browser and installation
+
+The browser app and CLI share the document index. Browser uploads, saved
+messages, attachment relationships, source excerpts, and document indexing
+jobs live in the same SQLite database, so a snapshot captures the whole
+workspace. A single background worker claims uploaded files and commits the
+document status and passages together. On restart it requeues interrupted
+indexing jobs and marks unfinished replies. Images use OCR for retrieval and
+are encoded separately for vision requests. Only a bounded window of recent
+turns, with the latest image turn in that window, is sent for inference.
+
+The installer reads a versioned model policy and selects the best compatible
+profile for detected RAM and NVIDIA VRAM. It verifies model capabilities
+against the local engine. It pins installed models to digest-derived aliases
+so pulling a mutable registry tag cannot silently change the running model
+or mix vectors of different revisions. A successful application update
+switches the systemd service to a new staged build.
+
+The browser runs unprivileged. The Updates page can request only two fixed
+maintenance operations. A systemd path unit watches for those requests and a
+root-owned service performs the check or installation. Code is fetched from a
+specific commit of the configured project repository, and the updater
+compares model digests and the stable Ollama release before applying changes.
+Controlled prerequisites are updated only during a requested installation.
+The application can switch back on a failed startup. Package and Ollama
+changes use their own installers and may already have taken effect if a later
+application step fails. Review the update service journal after a failure.

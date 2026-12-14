@@ -15,6 +15,8 @@ from time import perf_counter
 from urllib.parse import urlsplit
 
 from rag_index import Index, ModelError, Ollama
+from web_api import STATIC, WebAPI
+from workspace import Workspace
 
 # Avoid oversubscribing the VM when multiple requests run small matrix multiplies.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -50,7 +52,15 @@ class Server(ThreadingHTTPServer):
         self.index = index
         self.mode = "hybrid" if index.ollama.embedding_model else "keyword"
         super().__init__(address, Handler)
+        try:
+            self.workspace = Workspace(index)
+        except BaseException:
+            super().server_close()
+            raise
 
+    def server_close(self):
+        super().server_close()
+        self.workspace.close()
 
     def get_request(self):
         request, address = super().get_request()
@@ -81,7 +91,7 @@ class Server(ThreadingHTTPServer):
             self.requests.release()
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(WebAPI, BaseHTTPRequestHandler):
     server_version = "LocalRAG/1"
 
     def send_json(self, status, data):
@@ -90,18 +100,32 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.protected_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
-        if urlsplit(self.path).path == "/health":
+        target = urlsplit(self.path)
+        if target.path in STATIC or target.path.startswith("/api/"):
+            self.web("GET", target)
+        elif target.path == "/health":
             self.send_json(200, {"status": "ok", "default_mode": self.server.mode,
                                  **self.server.index.stats()})
         else:
             self.send_json(404, {"error": "Unknown route."})
 
+    def do_DELETE(self):
+        self.web("DELETE", urlsplit(self.path))
+
+    def do_PATCH(self):
+        self.web("PATCH", urlsplit(self.path))
+
     def do_POST(self):
-        route = urlsplit(self.path).path
+        target = urlsplit(self.path)
+        if target.path.startswith("/api/"):
+            self.web("POST", target)
+            return
+        route = target.path
         if route not in ("/search", "/ask"):
             self.send_json(404, {"error": "Unknown route."})
             return

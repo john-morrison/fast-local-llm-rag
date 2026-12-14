@@ -101,11 +101,11 @@ class Ollama:
             except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException) as error:
                 raise ModelError(f"Invalid Ollama embedding response: {error}") from error
 
-    def chat(self, messages):
+    def chat(self, messages, model=None, context=4096, max_tokens=512):
         with self.request("/api/chat", {
-            "model": self.chat_model, "messages": messages, "stream": True,
+            "model": model or self.chat_model, "messages": messages, "stream": True,
             "think": False, "keep_alive": "30m",
-            "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 512},
+            "options": {"temperature": 0, "num_ctx": context, "num_predict": max_tokens},
         }) as response:
             for line in response:
                 event = json.loads(line)
@@ -304,25 +304,34 @@ class Index:
             os.link(staged, destination)
 
     def store(self, conn, path, fingerprint, language, chunks, vectors):
-        with conn:
-            conn.execute("""
-                INSERT INTO documents(path, size, mtime, extractor, embedding_model, ocr_language)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime,
-                    extractor=excluded.extractor, embedding_model=excluded.embedding_model,
-                    ocr_language=excluded.ocr_language
-            """, (str(path), *fingerprint, EXTRACTOR_VERSION, self.ollama.embedding_model, language))
-            doc_id = conn.execute("SELECT id FROM documents WHERE path=?", (str(path),)).fetchone()[0]
-            conn.execute("DELETE FROM keywords WHERE rowid IN (SELECT id FROM chunks WHERE doc_id=?)",
-                         (doc_id,))
-            conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
-            for (locator, text), vector in zip(chunks, vectors, strict=True):
-                chunk_id = conn.execute(
-                    "INSERT INTO chunks(doc_id, locator, text, vector) VALUES (?, ?, ?, ?)",
-                    (doc_id, locator, text, vector),
-                ).lastrowid
-                conn.execute("INSERT INTO keywords(rowid, title, text) VALUES (?, ?, ?)",
-                             (chunk_id, path.name, text))
+        conn.execute("""
+            INSERT INTO documents(path, size, mtime, extractor, embedding_model, ocr_language)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime,
+                extractor=excluded.extractor, embedding_model=excluded.embedding_model,
+                ocr_language=excluded.ocr_language
+        """, (str(path), *fingerprint, EXTRACTOR_VERSION, self.ollama.embedding_model, language))
+        doc_id = conn.execute("SELECT id FROM documents WHERE path=?", (str(path),)).fetchone()[0]
+        self.clear_chunks(conn, doc_id)
+        for (locator, text), vector in zip(chunks, vectors, strict=True):
+            chunk_id = conn.execute(
+                "INSERT INTO chunks(doc_id, locator, text, vector) VALUES (?, ?, ?, ?)",
+                (doc_id, locator, text, vector),
+            ).lastrowid
+            conn.execute("INSERT INTO keywords(rowid, title, text) VALUES (?, ?, ?)",
+                         (chunk_id, path.name, text))
+        conn.execute("UPDATE meta SET revision=revision+1 WHERE id=1")
+
+    def clear_chunks(self, conn, doc_id):
+        conn.execute("DELETE FROM keywords WHERE rowid IN (SELECT id FROM chunks WHERE doc_id=?)",
+                     (doc_id,))
+        conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+
+    def remove(self, conn, path):
+        row = conn.execute("SELECT id FROM documents WHERE path=?", (str(path),)).fetchone()
+        if row:
+            self.clear_chunks(conn, row["id"])
+            conn.execute("DELETE FROM documents WHERE id=?", (row["id"],))
             conn.execute("UPDATE meta SET revision=revision+1 WHERE id=1")
 
     def ingest(self, root, workers, ocr_language, force=False, progress=None):
@@ -366,7 +375,8 @@ class Index:
                             vectors = self.encode_document(path, chunks)
                             if file_fingerprint(path) != before:
                                 raise ValueError("File changed during indexing. Retry ingestion.")
-                            self.store(conn, path, before, language, chunks, vectors)
+                            with conn:
+                                self.store(conn, path, before, language, chunks, vectors)
                             report["indexed"] += 1
                             if progress:
                                 progress(path, len(chunks))

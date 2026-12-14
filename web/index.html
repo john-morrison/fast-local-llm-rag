@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Library Chat</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Workspace">
+      <a class="brand" href="#" aria-label="Library Chat home"><span class="mark" aria-hidden="true">▤</span><span>Library Chat</span></a>
+      <button class="new-chat" id="new-chat" type="button"><span aria-hidden="true">＋</span> New chat</button>
+      <button class="library-nav" id="open-library" type="button"><span aria-hidden="true">▥</span> Document library <span id="file-count"></span></button>
+      <button class="library-nav" id="open-updates" type="button"><span aria-hidden="true">↻</span> Updates</button>
+      <div class="history">
+        <label for="chat-filter">Conversations</label>
+        <input id="chat-filter" type="search" autocomplete="off" placeholder="Search saved chats">
+        <nav id="chat-list" aria-label="Saved chats"></nav>
+      </div>
+    </aside>
+    <main>
+      <header class="topbar">
+        <button class="icon mobile-menu" id="menu" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">☰</button>
+        <span id="top-title">New chat</span>
+        <div id="chat-actions" hidden>
+          <button type="button" id="rename-chat">Rename</button>
+          <button type="button" id="export-chat">Export</button>
+          <button type="button" id="delete-chat" class="danger">Delete</button>
+        </div>
+      </header>
+
+      <section id="chat-view" class="view chat-view" aria-label="Chat">
+        <div id="conversation" class="conversation">
+          <div id="welcome" class="welcome">
+            <span class="welcome-mark" aria-hidden="true">▤</span>
+            <h1>What would you like to know?</h1>
+            <p>Ask a question, attach an image, or find answers in your documents.</p>
+            <button id="welcome-library" type="button">Open document library <span aria-hidden="true">↗</span></button>
+          </div>
+          <div id="messages"></div>
+        </div>
+        <form id="composer" class="composer">
+          <div id="attachments" class="attachments"></div>
+          <textarea id="prompt" aria-label="Message" placeholder="Write a message" rows="2" maxlength="6000"></textarea>
+          <div class="composer-actions">
+            <label class="attach-button" for="chat-files"><span aria-hidden="true">＋</span> Attach image</label>
+            <input class="sr-only" id="chat-files" type="file" accept="image/jpeg,image/png,image/webp" multiple>
+            <label class="library-toggle"><input id="use-library" type="checkbox" checked> Use library</label>
+            <div class="spacer"></div>
+            <button id="stop" type="button" hidden>Stop reply</button>
+            <button class="send" id="send" type="submit">Send <span aria-hidden="true">↑</span></button>
+          </div>
+          <p class="composer-status" id="composer-status" role="status" hidden></p>
+        </form>
+      </section>
+
+      <section id="library-view" class="view library-view" aria-labelledby="library-heading" hidden>
+        <div class="library-heading">
+          <div><h1 id="library-heading">Document library</h1><p>Uploaded files are indexed for your conversations.</p></div>
+          <label class="primary" for="library-files">Upload files <span aria-hidden="true">↑</span></label>
+          <input class="sr-only" id="library-files" type="file" accept=".pdf,.doc,.docx,.xlsx,.txt,.jpg,.jpeg,.png,.webp" multiple>
+        </div>
+        <div id="drop-zone" class="drop-zone">
+          <strong>Drop files here</strong>
+          <span>PDF, Word, Excel, text, JPEG, PNG, and WebP</span>
+        </div>
+        <p id="library-status" role="status" hidden></p>
+        <label class="sr-only" for="file-filter">Filter files by name</label>
+        <input id="file-filter" type="search" autocomplete="off" placeholder="Find a file by name">
+        <div id="file-list"></div>
+      </section>
+      <section id="updates-view" class="view library-view" aria-labelledby="updates-heading" hidden>
+        <div class="library-heading">
+          <div><h1 id="updates-heading">Updates</h1><p>Check for a newer application, model, or runtime.</p></div>
+        </div>
+        <div class="update-actions">
+          <button id="update-check" class="primary" type="button" disabled>Check for updates</button>
+          <button id="update-apply" type="button" disabled>Apply updates</button>
+        </div>
+        <p id="update-state" role="status">Checking installation status…</p>
+        <div id="update-details"></div>
+      </section>
+    </main>
+  </div>
+  <dialog id="action-dialog">
+    <form id="dialog-form">
+      <h2 id="dialog-title"></h2>
+      <p id="dialog-text"></p>
+      <label id="dialog-label">Conversation title<input id="dialog-input" maxlength="100"></label>
+      <div class="dialog-actions">
+        <button type="button" id="dialog-cancel">Cancel</button>
+        <button class="primary" id="dialog-confirm" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
