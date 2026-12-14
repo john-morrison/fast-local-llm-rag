@@ -25,6 +25,43 @@ forwarding command printed by the installer from your own computer, substituting
 your VM login and reachable hostname or IP if necessary. Keep the tunnel open
 and use the same browser address.
 
+### Install behind a corporate proxy
+
+The installer detects the standard `http_proxy`, `https_proxy`, and
+`no_proxy` variables, including uppercase variants. If the settings are
+missing or fail the connectivity check, an interactive installer asks for
+the proxy address and optional username and password. It hides the
+password and stores the settings in a root-only file so Ollama downloads and
+browser-triggered updates can use the same route. Connections to the local
+app and Ollama bypass the proxy.
+
+If the first download is blocked, download `install.sh` on an approved
+connection and copy it onto the VM. Then run:
+
+```sh
+bash install.sh --configure-proxy
+```
+
+For unattended installation, set the proxy variables before running the
+script. Use the correct scheme for the proxy itself. An HTTP proxy often
+handles HTTPS downloads through CONNECT, so `https_proxy=http://...` is
+valid. Use percent-encoded credentials when supplying an authenticated
+URL through environment variables.
+
+```sh
+export https_proxy=http://proxy.example.com:8080
+export no_proxy=.internal.example.com
+bash install.sh
+```
+
+To replace saved settings on an existing installation, run
+`bash install.sh --check-updates --configure-proxy`. Use
+`bash install.sh --check-updates --no-proxy` when moving to a direct
+connection. Package-manager settings maintained by your organization still
+apply. If the proxy inspects HTTPS, have IT add its CA to the Linux system
+trust store before setup. TLS certificate verification stays enabled.
+[Ollama proxy configuration](https://docs.ollama.com/faq#how-do-i-use-ollama-behind-a-proxy)
+
 ## Use the browser workspace
 
 - Open **Document library** to upload, download, delete, or retry files. Drag in

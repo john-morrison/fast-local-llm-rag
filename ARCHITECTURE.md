@@ -70,3 +70,10 @@ Controlled prerequisites are updated only during a requested installation.
 The application can switch back on a failed startup. Package and Ollama
 changes use their own installers and may already have taken effect if a later
 application step fails. Review the update service journal after a failure.
+
+Network proxy settings are carried into the installer across sudo without
+putting credentials in command-line arguments. A root-only environment file
+supplies package downloads, the maintenance service, and Ollama's HTTPS model
+pulls. Loopback requests stay local. Outbound update requests use curl and
+the system trust store so HTTP CONNECT proxies and TLS-enabled proxies use
+the same route as the installer.

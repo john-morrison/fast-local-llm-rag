@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Proxy credentials must not appear in shell traces.
+set +x
 set -Eeuo pipefail
 
 app=/opt/local-rag
@@ -6,6 +8,11 @@ state=/var/lib/local-rag
 update_state=/var/lib/local-rag-updates
 unit=/etc/systemd/system/local-rag.service
 config=/etc/local-rag-install.env
+proxy_env=/etc/local-rag-proxy.env
+systemd_units=/etc/systemd/system
+proxy_mode=auto
+proxy_input=0
+proxy_changed=0
 repo=john-morrison/fast-local-llm-rag
 source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 port=""
@@ -26,17 +33,215 @@ Library Chat installer for Oracle Linux 9 and Ubuntu 24.04 LTS (x86-64).
   bash install.sh --update       Apply updates from the published repository
   bash install.sh --port 8766    Install on an alternate loopback port
   bash install.sh --local-source Install the current source checkout
+  bash install.sh --configure-proxy  Prompt for new proxy settings
+  bash install.sh --no-proxy         Use a direct connection and clear the managed proxy
 EOF
 }
 
 fail() { printf 'Installation stopped. %s\n' "$*" >&2; exit 1; }
 step() { printf '\n%s\n' "$*"; }
 
+detect_proxy() {
+    proxy_http=${http_proxy:-${HTTP_PROXY:-}}
+    proxy_https=${https_proxy:-${HTTPS_PROXY:-}}
+    if [[ -z "$proxy_http" && -z "$proxy_https" ]]; then
+        proxy_https=${all_proxy:-${ALL_PROXY:-}}
+    fi
+    proxy_bypass=${no_proxy:-${NO_PROXY:-}}
+}
+
+read_saved_proxy() {
+    local key value
+    proxy_http="" proxy_https="" proxy_bypass=""
+    while IFS='=' read -r key value; do
+        case "$key" in
+            http_proxy) proxy_http=$value ;;
+            https_proxy) proxy_https=$value ;;
+            no_proxy) proxy_bypass=$value ;;
+        esac
+    done < "$proxy_env"
+}
+
+valid_proxy_url() {
+    local pattern='^https?://([A-Za-z0-9._~%+!$&()*+,;=:-]+@)?([A-Za-z0-9._-]+|\[[A-Fa-f0-9:.]+\])(:([0-9]{1,5}))?/?$'
+    [[ -z "$1" ]] && return 0
+    [[ "$1" =~ $pattern ]] || return 1
+    local number=${BASH_REMATCH[4]}
+    [[ -z "$number" ]] || ((10#$number >= 1 && 10#$number <= 65535))
+}
+
+encode_proxy_credential() {
+    local LC_ALL=C value=$1 index char
+    for ((index=0; index<${#value}; index++)); do
+        char=${value:index:1}
+        case "$char" in
+            [a-zA-Z0-9._~-]) printf '%s' "$char" ;;
+            *) printf '%%%02X' "'$char" ;;
+        esac
+    done
+}
+
+export_proxy() {
+    if [[ -n "$proxy_http" && "$proxy_http" != *://* ]]; then proxy_http="http://$proxy_http"; fi
+    if [[ -n "$proxy_https" && "$proxy_https" != *://* ]]; then proxy_https="http://$proxy_https"; fi
+    valid_proxy_url "$proxy_http" && valid_proxy_url "$proxy_https" || return 1
+    proxy_http=${proxy_http:-$proxy_https}
+    proxy_https=${proxy_https:-$proxy_http}
+    proxy_bypass=${proxy_bypass//[[:blank:]]/}
+    local bypass_pattern='^[][a-zA-Z0-9_.,:*/-]*$'
+    [[ "$proxy_bypass" =~ $bypass_pattern ]] || return 1
+    local host
+    for host in localhost 127.0.0.1 ::1 '[::1]'; do
+        if [[ ",$proxy_bypass," != *",$host,"* ]]; then
+            proxy_bypass="${proxy_bypass:+$proxy_bypass,}$host"
+        fi
+    done
+    export http_proxy=$proxy_http HTTP_PROXY=$proxy_http
+    export https_proxy=$proxy_https HTTPS_PROXY=$proxy_https
+    export no_proxy=$proxy_bypass NO_PROXY=$proxy_bypass
+    unset all_proxy ALL_PROXY
+}
+
+enter_proxy() {
+    local address answer user password
+    while true; do
+        printf 'Proxy address (example http://proxy.example.com:8080, input hidden, blank to cancel): ' >&2
+        IFS= read -r -s -u 8 address || return 1
+        printf '\n' >&2
+        [[ -n "$address" ]] || return 1
+        if [[ "$address" != *://* ]]; then address="http://$address"; fi
+        if valid_proxy_url "$address" && [[ "$address" != *@* ]]; then break; fi
+        printf 'Enter an HTTP or HTTPS proxy address without credentials.\n' >&2
+    done
+    printf 'Does the proxy require a username and password? [y/N] ' >&2
+    IFS= read -r -u 8 answer || return 1
+    if [[ "$answer" == [yY]* ]]; then
+        printf 'Proxy username: ' >&2
+        IFS= read -r -u 8 user || return 1
+        [[ -n "$user" ]] || return 1
+        printf 'Proxy password: ' >&2
+        IFS= read -r -s -u 8 password || return 1
+        printf '\n' >&2
+        address="${address%%://*}://$(encode_proxy_credential "$user"):$(encode_proxy_credential "$password")@${address#*://}"
+    fi
+    proxy_http=$address proxy_https=$address
+}
+
+proxy_probe() {
+    local url="https://raw.githubusercontent.com/$repo/main/install.sh" response
+    if ((local_source)); then url="https://ollama.com/install.sh"; fi
+    if command -v curl >/dev/null; then
+        response=$(curl -q --fail --silent --show-error --location --connect-timeout 5 --max-time 12 "$url") ||
+            return $?
+    elif command -v wget >/dev/null; then
+        response=$(wget -q --timeout=6 --tries=1 -O - "$url") || return $?
+    elif command -v python3 >/dev/null; then
+        response=$(python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=8).read(128).decode())' "$url") ||
+            return $?
+    else
+        return 125
+    fi
+    [[ "$response" == '#!'* ]] || return 1
+}
+
+configure_network() {
+    local interactive=0 from_environment=0 answer errors code
+    if [[ "$proxy_mode" == direct ]]; then
+        proxy_http="" proxy_https="" proxy_bypass=""
+        export_proxy
+        return
+    fi
+    if { exec 8</dev/tty; } 2>/dev/null; then interactive=1; fi
+    if [[ -n "$proxy_http$proxy_https" ]]; then
+        from_environment=1
+    elif [[ -f "$proxy_env" ]]; then
+        read_saved_proxy
+    fi
+    if [[ "$proxy_mode" == prompt ]]; then
+        ((interactive)) || fail "--configure-proxy needs a terminal. For unattended setup, set https_proxy."
+        enter_proxy || fail "Proxy setup was canceled."
+    elif ((from_environment && interactive && !update)); then
+        printf 'Proxy settings were detected. Use them? [Y/n] ' >&2
+        IFS= read -r -u 8 answer || fail "Proxy setup was canceled."
+        if [[ "$answer" == [nN]* ]]; then enter_proxy || fail "Proxy setup was canceled."; fi
+    fi
+    while true; do
+        if export_proxy; then
+            if errors=$(proxy_probe 2>&1); then break; else code=$?; fi
+            if ((code == 125)); then
+                if [[ -z "$proxy_http$proxy_https" ]] && ((interactive)); then
+                    printf 'No network test client is available yet. Does this VM require a proxy? [y/N] ' >&2
+                    IFS= read -r -u 8 answer || fail "Proxy setup was canceled."
+                    if [[ "$answer" == [yY]* ]]; then
+                        enter_proxy || fail "Proxy setup was canceled."
+                        export_proxy || fail "The proxy settings are invalid."
+                    fi
+                fi
+                break
+            fi
+            case "$errors" in
+                *407*) printf 'The proxy requires authentication or rejected the credentials.\n' >&2 ;;
+                *certificate*|*CERTIFICATE*) printf 'TLS verification failed. If your proxy inspects HTTPS, have IT install its CA into the Linux system trust store.\n' >&2 ;;
+                *) printf 'Could not reach the download server. A corporate proxy or firewall may be required.\n' >&2 ;;
+            esac
+        else
+            printf 'Proxy settings are invalid. Use an HTTP or HTTPS proxy URL and a comma-separated NO_PROXY list.\n' >&2
+        fi
+        ((interactive)) || fail "Check network access and set https_proxy, or run with --configure-proxy in a terminal."
+        enter_proxy || fail "Proxy setup was canceled."
+    done
+    if ((interactive)); then exec 8<&-; fi
+    if [[ -n "$proxy_https" ]]; then step "Using a proxy for external downloads"; fi
+}
+
+write_proxy_file() {
+    local destination=$1 temporary
+    temporary=$(mktemp "${destination}.XXXXXXXX")
+    cat > "$temporary"
+    if [[ -f "$destination" ]] && cmp -s "$temporary" "$destination" && [[ ! -L "$destination" ]]; then
+        chmod 0600 "$destination"
+        rm -f -- "$temporary"
+    else
+        chmod 0600 "$temporary"
+        mv -f -- "$temporary" "$destination"
+        proxy_changed=1
+    fi
+}
+
+save_proxy() {
+    if [[ -z "$proxy_http$proxy_https" && ! -e "$proxy_env" && "$proxy_mode" != direct ]]; then return; fi
+    local variable
+    local contents=""
+    for variable in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+        printf -v contents '%s%s=%s\n' "$contents" "$variable" "${!variable}"
+    done
+    write_proxy_file "$proxy_env" <<EOF
+${contents}all_proxy=
+ALL_PROXY=
+EOF
+    install -d -m 0755 "$systemd_units/ollama.service.d" "$systemd_units/local-rag-update.service.d"
+    write_proxy_file "$systemd_units/ollama.service.d/90-local-rag-proxy.conf" <<EOF
+[Service]
+EnvironmentFile=$proxy_env
+UnsetEnvironment=HTTP_PROXY http_proxy ALL_PROXY all_proxy
+EOF
+    write_proxy_file "$systemd_units/local-rag-update.service.d/90-local-rag-proxy.conf" <<EOF
+[Service]
+EnvironmentFile=$proxy_env
+EOF
+    if ((proxy_changed)); then systemctl daemon-reload; fi
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --check) check=1 ;;
         --check-updates) check_updates=1 ;;
+        --configure-proxy) proxy_mode=prompt ;;
+        --no-proxy) proxy_mode=direct ;;
+        --proxy-stdin) proxy_input=1 ;;
         --update) update=1 ;;
         --local-source) local_source=1 ;;
         --port) (($# > 1)) || fail "Enter a port number."; port="$2"; shift ;;
@@ -83,17 +288,36 @@ fi
 
 if ((EUID != 0)); then
     command -v sudo >/dev/null || fail "Run the installer using an administrator account with sudo."
-    sudo /bin/bash "${BASH_SOURCE[0]}" "${arguments[@]}"
+    detect_proxy
+    sudo -v
+    printf '%s\0' "$proxy_http" "$proxy_https" "$proxy_bypass" |
+        sudo /bin/bash "${BASH_SOURCE[0]}" "${arguments[@]}" --proxy-stdin
     if ((!check_updates)) && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v xdg-open >/dev/null; then
         xdg-open "http://127.0.0.1:$port" >/dev/null 2>&1 || true
     fi
     exit 0
 fi
 
+if ((proxy_input)) && [[ -z "$revision" ]]; then
+    IFS= read -r -d '' proxy_http && IFS= read -r -d '' proxy_https && IFS= read -r -d '' proxy_bypass ||
+        fail "Could not transfer proxy settings through sudo."
+else
+    detect_proxy
+fi
+if [[ -z "$revision" ]]; then
+    configure_network
+else
+    export_proxy || fail "Invalid proxy settings in the installation bundle."
+fi
+
 if ((check_updates)); then
     [[ -x "$app/current/.venv/bin/python" ]] || fail "Install Library Chat before checking for updates."
     if systemctl is-active --quiet local-rag-update.service; then
         fail "Maintenance is already running. Open Updates to see its status."
+    fi
+    save_proxy
+    if ((proxy_changed)) && systemctl is-active --quiet ollama.service; then
+        systemctl restart ollama.service
     fi
     runuser -u local-rag -- touch "$state/update-check.request"
     systemctl start local-rag-update.service
@@ -113,10 +337,10 @@ if [[ -z "$revision" && "$local_source" == 0 ]]; then
     fi
     bundle=$(mktemp -d)
     trap 'rm -rf -- "$bundle"' EXIT
-    curl -fsSL --retry 2 "https://api.github.com/repos/$repo/commits/main" -o "$bundle/commit.json"
+    curl -q -fsSL --retry 2 "https://api.github.com/repos/$repo/commits/main" -o "$bundle/commit.json"
     revision=$(awk -F '"' '/^[[:space:]]*"sha":/ {print $4; exit}' "$bundle/commit.json")
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || fail "The application revision could not be verified."
-    curl -fsSL --retry 2 "https://codeload.github.com/$repo/tar.gz/$revision" -o "$bundle/source.tar.gz"
+    curl -q -fsSL --retry 2 "https://codeload.github.com/$repo/tar.gz/$revision" -o "$bundle/source.tar.gz"
     tar -xzf "$bundle/source.tar.gz" -C "$bundle" --strip-components=1 --no-same-owner --no-same-permissions
     /bin/bash "$bundle/install.sh" "${arguments[@]}" --bundle-revision "$revision"
     exit 0
@@ -155,6 +379,7 @@ read -r chat embed profile < <("$python" "$source_dir/maintenance.py" select)
 [[ -n "$chat" && -n "$embed" ]] || fail "The model policy did not return a compatible model."
 
 step "Preparing Ollama"
+save_proxy
 if ! command -v ollama >/dev/null || ! systemctl cat ollama.service >/dev/null 2>&1; then
     install_engine=latest
 else
@@ -163,7 +388,7 @@ else
 fi
 if [[ -n "$install_engine" ]]; then
     engine_script=$(mktemp)
-    curl -fsSL --retry 2 https://ollama.com/install.sh -o "$engine_script"
+    curl -q -fsSL --retry 2 https://ollama.com/install.sh -o "$engine_script"
     if [[ "$install_engine" == latest ]]; then
         /bin/sh "$engine_script"
     else
@@ -172,7 +397,7 @@ if [[ -n "$install_engine" ]]; then
     rm -f -- "$engine_script"
 fi
 systemctl enable --now ollama.service
-if [[ -n "$install_engine" ]]; then
+if [[ -n "$install_engine" ]] || ((proxy_changed)); then
     systemctl restart ollama.service
 fi
 for _ in {1..30}; do
@@ -182,14 +407,14 @@ done
 curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:11434/api/version >/dev/null ||
     fail "Ollama did not start. Review systemctl status ollama."
 step "Downloading and verifying the $profile text and vision model ($chat) and retrieval model ($embed)"
-NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost OLLAMA_HOST=127.0.0.1:11434 ollama pull "$chat"
-NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost OLLAMA_HOST=127.0.0.1:11434 ollama pull "$embed"
+env -u HTTP_PROXY -u http_proxy OLLAMA_HOST=127.0.0.1:11434 ollama pull "$chat"
+env -u HTTP_PROXY -u http_proxy OLLAMA_HOST=127.0.0.1:11434 ollama pull "$embed"
 mapfile -t digests < <("$python" "$source_dir/maintenance.py" verify "$chat" "$embed")
 ((${#digests[@]} == 2)) || fail "The selected models did not verify. Check that Ollama is current."
 embed_alias="${embed%%:*}:rag-${digests[1]:0:16}"
 chat_alias="${chat%%:*}:rag-${digests[0]:0:16}"
-NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost OLLAMA_HOST=127.0.0.1:11434 ollama cp "$embed" "$embed_alias"
-NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost OLLAMA_HOST=127.0.0.1:11434 ollama cp "$chat" "$chat_alias"
+env -u HTTP_PROXY -u http_proxy OLLAMA_HOST=127.0.0.1:11434 ollama cp "$embed" "$embed_alias"
+env -u HTTP_PROXY -u http_proxy OLLAMA_HOST=127.0.0.1:11434 ollama cp "$chat" "$chat_alias"
 
 step "Installing Library Chat"
 getent passwd local-rag >/dev/null || useradd --system --user-group --home-dir "$state" --shell /sbin/nologin local-rag
@@ -201,7 +426,10 @@ install -m 0644 "$source_dir/"{rag_index.py,rag_server.py,workspace.py,web_api.p
 install -d "$release/web"
 install -m 0644 "$source_dir/web/"{index.html,style.css,app.js} "$release/web"
 "$python" -m venv "$release/.venv"
-"$release/.venv/bin/python" -m pip install --disable-pip-version-check -r "$release/requirements.txt"
+trust_bundle=/etc/ssl/certs/ca-certificates.crt
+if [[ "$manager" == dnf ]]; then trust_bundle=/etc/pki/tls/certs/ca-bundle.crt; fi
+PIP_CERT="${PIP_CERT:-$trust_bundle}" "$release/.venv/bin/python" -m pip install \
+    --disable-pip-version-check -r "$release/requirements.txt"
 "$release/.venv/bin/python" "$release/maintenance.py" record "$release/deployment.json" \
     "$revision" "$chat" "${digests[0]}" "$embed" "${digests[1]}"
 "$release/.venv/bin/python" -B "$release/rag_server.py" --help >/dev/null

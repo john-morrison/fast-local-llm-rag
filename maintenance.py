@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 REPOSITORY = "john-morrison/fast-local-llm-rag"
 HERE = Path(__file__).resolve().parent
@@ -40,16 +40,35 @@ def os_id():
     raise ValueError("Could not identify this Linux distribution.")
 
 
+def external_request(url, accept="application/json", header_path=None):
+    command = [
+        "curl", "-q", "--fail", "--silent", "--show-error", "--location",
+        "--connect-timeout", "6", "--max-time", "20", "--max-filesize", "2097152",
+        "--user-agent", "Local-RAG-Updater", "--header", f"Accept: {accept}",
+    ]
+    if header_path is not None:
+        command.extend(["--dump-header", str(header_path)])
+    result = subprocess.run([*command, url], capture_output=True, check=False, timeout=24)
+    if result.returncode:
+        # Curl diagnostics may contain proxy details. Keep them out of the update log and UI.
+        if b"407" in result.stderr:
+            raise ValueError("The proxy rejected the update request. Check its credentials.")
+        if result.returncode in {51, 60, 77}:
+            raise ValueError("TLS verification failed. Check the Linux system trust store.")
+        raise ValueError(f"External request failed (curl exit {result.returncode}).")
+    if len(result.stdout) > 2097152:
+        raise ValueError("The update request returned too much data.")
+    return result.stdout
+
+
 def json_request(url, body=None):
+    if not url.startswith(OLLAMA + "/"):
+        return json.loads(external_request(url))
     headers = {"User-Agent": "Local-RAG-Updater", "Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     request = Request(url, None if body is None else json.dumps(body).encode(), headers)
-    if url.startswith(OLLAMA + "/"):
-        response = LOCAL.open(request, timeout=12)
-    else:
-        response = urlopen(request, timeout=18)
-    with response:
+    with LOCAL.open(request, timeout=12) as response:
         return json.load(response)
 
 
@@ -125,13 +144,18 @@ def manifest_digest(tag):
     if not MODEL.fullmatch(tag):
         raise ValueError("Invalid registry model tag.")
     name, _, label = tag.partition(":")
-    request = Request(REGISTRY + name + "/manifests/" + (label or "latest"),
-                      headers={"Accept": "application/vnd.docker.distribution.manifest.v2+json"})
-    with urlopen(request, timeout=18) as response:
-        body = response.read(2 * 1024 * 1024 + 1)
-        if len(body) > 2 * 1024 * 1024:
-            raise ValueError("The registry returned an invalid manifest.")
-        value = (response.headers.get("Ollama-Content-Digest") or response.headers.get("Docker-Content-Digest")
+    url = REGISTRY + name + "/manifests/" + (label or "latest")
+    with tempfile.TemporaryDirectory() as workspace:
+        header_file = Path(workspace) / "headers"
+        body = external_request(url, "application/vnd.docker.distribution.manifest.v2+json", header_file)
+        headers = {}
+        for line in header_file.read_text(errors="replace").splitlines():
+            if line.startswith("HTTP/"):
+                headers.clear()
+            key, delimiter, value = line.partition(":")
+            if delimiter:
+                headers[key.lower()] = value.strip()
+        value = (headers.get("ollama-content-digest") or headers.get("docker-content-digest")
                  or hashlib.sha256(body).hexdigest())
     match = DIGEST.fullmatch(value)
     if not match:
